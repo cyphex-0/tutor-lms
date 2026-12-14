@@ -1,0 +1,325 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL") // Pooled connection (Neon/Supabase PgBouncer)
+  directUrl = env("DIRECT_URL")   // Direct connection for migrations
+}
+
+enum Role {
+  TEACHER
+  STUDENT
+}
+
+enum LinkStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  ARCHIVED
+}
+
+model User {
+  id               String    @id @default(cuid())
+  name             String
+  normalizedName   String?   // Lowercase, single-spaced for access-code login matching
+  email            String?   @unique // Nullable for email-less students
+  emailVerified    DateTime?
+  image            String?
+  role             Role?     // Null until Google OAuth user selects role on /onboarding
+  teacherCode      String?   @unique // e.g., "TCH-4829" (populated for TEACHER)
+  accessCodeDigest String?   @unique // HMAC-SHA256(pepper, 8-digit code) for O(1) lookup
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  // Auth.js relations
+  accounts Account[]
+
+  // Multi-tenant Teacher <-> Student links
+  teacherLinks TeacherStudent[] @relation("TeacherRelation")
+  studentLinks TeacherStudent[] @relation("StudentRelation")
+
+  // Teacher-owned subjects
+  subjects Subject[] @relation("TeacherSubjects")
+
+  // Daily checklists
+  teacherChecklists DailyChecklist[] @relation("TeacherChecklists")
+  studentChecklists DailyChecklist[] @relation("StudentChecklists")
+
+  // Exams & Notifications (Phase 4)
+  teacherExams    Exam[]           @relation("TeacherExams")
+  examAssignments ExamAssignment[]
+  examAttempts    ExamAttempt[]
+  notifications   Notification[]
+
+  @@index([role])
+  @@index([accessCodeDigest])
+}
+
+model Account {
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([provider, providerAccountId])
+}
+
+model TeacherStudent {
+  id        String     @id @default(cuid())
+  teacherId String
+  studentId String
+  status    LinkStatus @default(PENDING)
+  createdBy Role       // TEACHER (direct code) or STUDENT (invite code)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  teacher          User             @relation("TeacherRelation", fields: [teacherId], references: [id], onDelete: Cascade)
+  student          User             @relation("StudentRelation", fields: [studentId], references: [id], onDelete: Cascade)
+  assignedSubjects StudentSubject[]
+
+  @@unique([teacherId, studentId])
+  @@index([teacherId, status])
+  @@index([studentId, status])
+}
+
+model Subject {
+  id        String   @id @default(cuid())
+  teacherId String
+  name      String
+  colorHex  String   @default("#2563EB")
+  createdAt DateTime @default(now())
+
+  teacher            User             @relation("TeacherSubjects", fields: [teacherId], references: [id], onDelete: Cascade)
+  studentAssignments StudentSubject[]
+  dailyChecklists    DailyChecklist[]
+  exams              Exam[]
+
+  @@unique([teacherId, name])
+  @@index([teacherId])
+}
+
+model StudentSubject {
+  id               String   @id @default(cuid())
+  teacherStudentId String
+  subjectId        String
+  assignedAt       DateTime @default(now())
+
+  teacherStudent TeacherStudent @relation(fields: [teacherStudentId], references: [id], onDelete: Cascade)
+  subject        Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@unique([teacherStudentId, subjectId])
+  @@index([subjectId])
+}
+
+model DailyChecklist {
+  id        String   @id @default(cuid())
+  teacherId String
+  studentId String
+  subjectId String
+  date      DateTime @db.Date // Stored as YYYY-MM-DD (UTC midnight)
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  teacher User            @relation("TeacherChecklists", fields: [teacherId], references: [id], onDelete: Cascade)
+  student User            @relation("StudentChecklists", fields: [studentId], references: [id], onDelete: Cascade)
+  subject Subject         @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  items   ChecklistItem[]
+
+  @@unique([teacherId, studentId, subjectId, date])
+  @@index([teacherId, date])
+  @@index([teacherId, date, studentId])
+  @@index([studentId, date])
+}
+
+model ChecklistItem {
+  id              String    @id @default(cuid())
+  checklistId     String
+  title           String
+  description     String?
+  sortOrder       Int       @default(0)
+  isCompleted     Boolean   @default(false)
+  completedAt     DateTime?
+  teacherReviewed Boolean   @default(false)
+  teacherFeedback String?
+  createdAt       DateTime  @default(now())
+
+  checklist   DailyChecklist   @relation(fields: [checklistId], references: [id], onDelete: Cascade)
+  proofImages TaskProofImage[]
+
+  @@index([checklistId, sortOrder])
+}
+
+model TaskProofImage {
+  id              String   @id @default(cuid())
+  checklistItemId String
+  objectKey       String   @unique
+  url             String
+  mimeType        String
+  sizeBytes       Int
+  uploadedAt      DateTime @default(now())
+
+  checklistItem ChecklistItem @relation(fields: [checklistItemId], references: [id], onDelete: Cascade)
+
+  @@index([checklistItemId])
+}
+
+enum ExamType {
+  WRITTEN_CQ
+  MCQ
+}
+
+enum ExamStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+  AUTO_SUBMITTED
+  MISSED
+}
+
+enum NotificationType {
+  MISSED_SUBMISSION
+  EXAM_SUBMITTED
+  JOIN_REQUEST
+}
+
+model Exam {
+  id               String     @id @default(cuid())
+  teacherId        String
+  subjectId        String
+  title            String
+  topic            String?
+  instructions     String?
+  type             ExamType
+  durationMinutes  Int        // Strictly positive integer (e.g., 5..240)
+  totalMarks       Float
+  questionPaperUrl String?    // Optional image/PDF for WRITTEN_CQ
+  questionPaperKey String?
+  status           ExamStatus @default(DRAFT)
+  availableFrom    DateTime?
+  availableUntil   DateTime?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  teacher      User             @relation("TeacherExams", fields: [teacherId], references: [id], onDelete: Cascade)
+  subject      Subject          @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  assignments  ExamAssignment[]
+  attempts     ExamAttempt[]
+  mcqQuestions McqQuestion[]
+
+  @@index([teacherId, status])
+  @@index([subjectId])
+}
+
+model ExamAssignment {
+  id         String    @id @default(cuid())
+  examId     String
+  studentId  String
+  assignedAt DateTime  @default(now())
+  dueAt      DateTime?
+
+  exam    Exam @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student User @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([examId, studentId])
+  @@index([studentId])
+}
+
+model ExamAttempt {
+  id              String        @id @default(cuid())
+  examId          String
+  studentId       String
+  teacherId       String        // Denormalized from Exam for fast tenant-scoped queries
+  startedAt       DateTime      @default(now())
+  endsAt          DateTime      // startedAt + exam.durationMinutes * 60_000 (Authoritative)
+  submittedAt     DateTime?
+  status          AttemptStatus @default(IN_PROGRESS)
+  score           Float?
+  gradedAt        DateTime?
+  teacherFeedback String?
+
+  exam          Exam                     @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student       User                     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  writtenImages WrittenSubmissionImage[]
+  mcqAnswers    McqAnswer[]
+
+  @@unique([examId, studentId]) // One attempt per student per exam
+  @@index([teacherId, status])
+  @@index([teacherId, status, startedAt])
+  @@index([status, endsAt])     // Optimizes expired-attempt sweeper
+}
+
+model WrittenSubmissionImage {
+  id         String   @id @default(cuid())
+  attemptId  String
+  objectKey  String   @unique
+  url        String
+  pageNumber Int
+  uploadedAt DateTime @default(now())
+
+  attempt ExamAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@index([attemptId, pageNumber])
+}
+
+model McqQuestion {
+  id                 String   @id @default(cuid())
+  examId             String
+  questionText       String
+  options            String[] // Strictly 4 strings validated by Zod
+  correctOptionIndex Int      // 0, 1, 2, or 3
+  marks              Float    @default(1)
+  explanation        String?
+  sortOrder          Int
+
+  exam    Exam        @relation(fields: [examId], references: [id], onDelete: Cascade)
+  answers McqAnswer[]
+
+  @@index([examId, sortOrder])
+}
+
+model McqAnswer {
+  id                  String   @id @default(cuid())
+  attemptId           String
+  questionId          String
+  selectedOptionIndex Int      // 0, 1, 2, or 3
+  isCorrect           Boolean  // Computed server-side upon selection
+  answeredAt          DateTime @default(now())
+
+  attempt  ExamAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question McqQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, questionId]) // Hard DB enforcement of Single-Select Lock
+  @@index([attemptId])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String           // Recipient (Teacher)
+  type      NotificationType
+  title     String
+  message   String
+  metadata  Json?            // { examId, attemptId, studentId }
+  isRead    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt(sort: Desc)])
+}
